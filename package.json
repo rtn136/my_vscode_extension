@@ -1,10 +1,10 @@
 {
   "name": "ratan-generate-commit",
   "displayName": "Ratan Generate Commit Message",
-  "description": "Generate commit messages using a local Ollama model",
-  "version": "0.0.1",
+  "description": "Generate commit messages using an OpenAI-compatible AI gateway",
+  "version": "0.0.2",
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.100.0"
   },
   "categories": [
     "Source Control"
@@ -37,22 +37,27 @@
     },
     "configuration": {
       "type": "object",
-      "title": "Ratan (Ollama) settings",
+      "title": "Ratan AI Settings",
       "properties": {
-        "ratan.ollama.url": {
+        "ratan.api.url": {
           "type": "string",
-          "default": "https://ollama.ai.bwisedev.io",
-          "description": "Base URL for local Ollama API (do not expose publicly)."
+          "default": "http://ai-gateway.internal.sai360.com/openai/v1",
+          "description": "Base URL for the OpenAI-compatible AI gateway."
         },
-        "ratan.ollama.model": {
+        "ratan.api.tokenFilePath": {
           "type": "string",
-          "default": "gemma3",
-          "description": "Name of the Ollama model to use (e.g. gemma3, llama2)."
+          "default": "",
+          "description": "Path to a file containing the APISIX bearer token. Supports absolute paths, workspace-relative paths, and ~/."
         },
-        "ratan.ollama.temperature": {
+        "ratan.api.model": {
+          "type": "string",
+          "default": "gpt-4o-mini",
+          "description": "Model name to send to the OpenAI-compatible gateway."
+        },
+        "ratan.api.temperature": {
           "type": "number",
           "default": 0.2,
-          "description": "Temperature for generation (0.0 - 1.0). Lower for deterministic messages."
+          "description": "Temperature for generation (0.0 - 1.0). Lower values are more deterministic."
         }
       }
     }

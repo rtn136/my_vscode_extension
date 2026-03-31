@@ -1,14 +1,135 @@
 // src/extension.ts
 import * as vscode from 'vscode';
 import { exec } from 'child_process';
+import { promises as fs } from 'fs';
 import * as http from 'http';
 import * as https from 'https';
+import * as path from 'path';
 import { URL } from 'url';
 import { promisify } from 'util';
 
 const execP = promisify(exec);
 
-function postJson(urlString: string, payload: any): Promise<any> {
+function extractContentFromSse(raw: string): string {
+  const contentParts: string[] = [];
+
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) {
+      continue;
+    }
+
+    const data = trimmed.slice(5).trim();
+    if (!data || data === '[DONE]') {
+      continue;
+    }
+
+    try {
+      const parsed = JSON.parse(data);
+      const directContent = parsed?.choices?.[0]?.delta?.content ?? parsed?.choices?.[0]?.message?.content;
+      if (typeof directContent === 'string') {
+        contentParts.push(directContent);
+      } else if (Array.isArray(directContent)) {
+        contentParts.push(
+          directContent
+            .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
+            .join('')
+        );
+      }
+    } catch (e) {
+      // Ignore malformed SSE fragments and keep parsing.
+    }
+  }
+
+  return contentParts.join('').trim();
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function stripCodeFences(text: string): string {
+  return text
+    .replace(/^```[a-zA-Z0-9_-]*\n?/, '')
+    .replace(/\n?```$/, '')
+    .trim();
+}
+
+function sanitizeSubjectLine(subject: string): string {
+  let cleaned = subject.trim();
+  cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, '');
+  cleaned = cleaned.replace(/^commit message:\s*/i, '');
+  cleaned = cleaned.replace(/\.$/, '');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+
+  if (cleaned.length <= 72) {
+    return cleaned;
+  }
+
+  return `${cleaned.slice(0, 69).trimEnd()}...`;
+}
+
+function wrapLine(text: string, width = 72): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = '';
+
+  for (const word of words) {
+    const next = current ? `${current} ${word}` : word;
+    if (next.length > width && current) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = next;
+    }
+  }
+
+  if (current) {
+    lines.push(current);
+  }
+
+  return lines;
+}
+
+function normalizeBodyLine(line: string): string {
+  return line
+    .replace(/^[-*]\s*/, '')
+    .replace(/^[0-9]+\.\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatCommitMessage(raw: string): string {
+  let text = stripCodeFences(normalizeWhitespace(raw));
+
+  if (!text) {
+    return text;
+  }
+
+  const lines = text.split('\n').map((line) => line.trim());
+  const nonEmptyLines = lines.filter(Boolean);
+  if (nonEmptyLines.length === 0) {
+    return '';
+  }
+
+  const subject = sanitizeSubjectLine(nonEmptyLines[0]);
+
+  const bodyCandidates = nonEmptyLines
+    .slice(1)
+    .map(normalizeBodyLine)
+    .filter((line) => line.length > 0 && line.toLowerCase() !== subject.toLowerCase());
+
+  if (bodyCandidates.length === 0) {
+    return subject;
+  }
+
+  const bodyText = bodyCandidates.join(' ');
+  const wrappedBody = wrapLine(bodyText);
+
+  return [subject, ...[''], ...wrappedBody].join('\n').trim();
+}
+
+function postJson(urlString: string, payload: any, headers: Record<string, string> = {}): Promise<any> {
   return new Promise((resolve, reject) => {
     const url = new URL(urlString);
     const body = JSON.stringify(payload);
@@ -20,7 +141,8 @@ function postJson(urlString: string, payload: any): Promise<any> {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body)
+        'Content-Length': Buffer.byteLength(body),
+        ...headers
       }
     };
 
@@ -30,12 +152,19 @@ function postJson(urlString: string, payload: any): Promise<any> {
       res.on('data', (d) => chunks.push(d));
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString();
+        if ((res.statusCode ?? 500) >= 400) {
+          reject(new Error(`HTTP ${res.statusCode}: ${raw}`));
+          return;
+        }
         try {
-          // Ollama streams by default; but if stream=false it returns a final JSON.
           const json = JSON.parse(raw);
           resolve(json);
         } catch (e) {
-          // Not JSON? return raw
+          const sseContent = extractContentFromSse(raw);
+          if (sseContent) {
+            resolve({ choices: [{ message: { content: sseContent } }] });
+            return;
+          }
           resolve(raw);
         }
       });
@@ -64,12 +193,42 @@ async function getStagedDiff(workspacePath?: string): Promise<string> {
   }
 }
 
+function resolveConfiguredPath(configuredPath: string, workspacePath?: string): string {
+  if (configuredPath.startsWith('~/')) {
+    const homeDir = process.env.HOME || process.env.USERPROFILE || '';
+    return path.join(homeDir, configuredPath.slice(2));
+  }
+
+  if (path.isAbsolute(configuredPath)) {
+    return configuredPath;
+  }
+
+  if (workspacePath) {
+    return path.join(workspacePath, configuredPath);
+  }
+
+  return configuredPath;
+}
+
+async function readApiToken(tokenFilePath: string, workspacePath?: string): Promise<string> {
+  const resolvedPath = resolveConfiguredPath(tokenFilePath, workspacePath);
+  const rawToken = await fs.readFile(resolvedPath, 'utf8');
+  const token = rawToken.trim();
+
+  if (!token) {
+    throw new Error(`Token file is empty: ${resolvedPath}`);
+  }
+
+  return token;
+}
+
 export async function activate(context: vscode.ExtensionContext) {
   const disposable = vscode.commands.registerCommand('ratan.copilot.git.generateCommitMessage', async () => {
     const config = vscode.workspace.getConfiguration('ratan');
-    const ollamaUrl = config.get<string>('ollama.url', 'http://localhost:11434');
-    const model = config.get<string>('ollama.model', 'gemma3');
-    const temperature = config.get<number>('ollama.temperature', 0.2);
+    const apiUrl = config.get<string>('api.url', 'http://ai-gateway.internal.sai360.com/openai/v1');
+    const tokenFilePath = config.get<string>('api.tokenFilePath', '');
+    const model = config.get<string>('api.model', 'gpt-4o-mini');
+    const temperature = config.get<number>('api.temperature', 0.2);
 
     const workspaceFolders = vscode.workspace.workspaceFolders;
     const cwd = workspaceFolders?.[0]?.uri.fsPath;
@@ -86,6 +245,11 @@ export async function activate(context: vscode.ExtensionContext) {
           return;
         }
 
+        if (!tokenFilePath.trim()) {
+          vscode.window.showErrorMessage('Set "ratan.api.tokenFilePath" to the APISIX token file before generating a commit message.');
+          return;
+        }
+
         // Build prompt
         const prompt = `You are an expert commit message writer. Given the git diff below, produce a concise, conventional-commit-style message.
 Return two parts separated by a blank line:
@@ -99,35 +263,48 @@ ${diff}
 \`\`\`
 `;
 
-        // Call Ollama /api/generate
+        const apiToken = await readApiToken(tokenFilePath, cwd);
         const payload = {
           model,
-          prompt,
+          temperature,
           stream: false,
-          options: {
-            temperature
-          }
+          messages: [
+            {
+              role: 'system',
+              content: 'You write concise, conventional-commit-style git commit messages.'
+            },
+            {
+              role: 'user',
+              content: prompt
+            }
+          ]
         };
 
-        const apiEndpoint = `${ollamaUrl.replace(/\/+$/, '')}/api/generate`;
-        const res = await postJson(apiEndpoint, payload);
+        const apiEndpoint = `${apiUrl.replace(/\/+$/, '')}/chat/completions`;
+        const res = await postJson(apiEndpoint, payload, {
+          Authorization: `Bearer ${apiToken}`
+        });
 
-        // Ollama's generate endpoint may return structure like { completion: "...", ... } or a 'content' field
         let generated = '';
         if (typeof res === 'string') {
           generated = res;
         } else {
-          // try common shapes
-          generated = (res?.response || res?.text || res?.result || res?.content || res?.completion || '') as string;
-          // fallback: search for first string in object
+          const messageContent = res?.choices?.[0]?.message?.content;
+          if (typeof messageContent === 'string') {
+            generated = messageContent;
+          } else if (Array.isArray(messageContent)) {
+            generated = messageContent
+              .map((part: any) => (typeof part?.text === 'string' ? part.text : ''))
+              .join('');
+          }
+
+          generated = generated || (res?.response || res?.text || res?.result || res?.content || res?.completion || '') as string;
           if (!generated) {
-            const firstStr = JSON.stringify(res);
-            generated = firstStr;
+            generated = JSON.stringify(res);
           }
         }
 
-        // Rudimentary clean-up: some outputs include JSON wrapping or extra newlines.
-        generated = generated.toString().trim();
+        generated = formatCommitMessage(generated.toString());
 
         // If Git extension is available, set inputBox
         const gitExt = vscode.extensions.getExtension('vscode.git')?.exports;
