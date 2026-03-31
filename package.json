@@ -1,0 +1,73 @@
+{
+  "name": "ratan-generate-commit",
+  "displayName": "Ratan Generate Commit Message",
+  "description": "Generate commit messages using a local Ollama model",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Source Control"
+  ],
+  "activationEvents": [
+    "onCommand:ratan.copilot.git.generateCommitMessage"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "ratan.copilot.git.generateCommitMessage",
+        "title": "Ratan: Generate Commit Message"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "ratan.copilot.git.generateCommitMessage",
+          "when": "scmProvider == 'git'",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "ratan.copilot.git.generateCommitMessage",
+          "when": "scmProvider == 'git'"
+        }
+      ]
+    },
+    "configuration": {
+      "type": "object",
+      "title": "Ratan (Ollama) settings",
+      "properties": {
+        "ratan.ollama.url": {
+          "type": "string",
+          "default": "https://ollama.ai.bwisedev.io",
+          "description": "Base URL for local Ollama API (do not expose publicly)."
+        },
+        "ratan.ollama.model": {
+          "type": "string",
+          "default": "gemma3",
+          "description": "Name of the Ollama model to use (e.g. gemma3, llama2)."
+        },
+        "ratan.ollama.temperature": {
+          "type": "number",
+          "default": 0.2,
+          "description": "Temperature for generation (0.0 - 1.0). Lower for deterministic messages."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run build",
+    "test": "node ./out/test/runTest.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2",
+    "@types/node": "^18.0.0",
+    "@types/vscode": "^1.100.0",
+    "@vscode/test-electron": "^2.3.0"
+  }
+}
